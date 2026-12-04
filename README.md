@@ -1,5 +1,8 @@
 # not-quite-tiny-dfr: local changes
 
+> The latest version of these changes, together with the full Touch Bar config and widgets, lives in
+> [macbook-t2-linux-tools/touchbar](https://github.com/ECU-Diagnostics/macbook-t2-linux-tools/tree/main/touchbar).
+
 A patch against [emzmo/not-quite-tiny-dfr](https://github.com/emzmo/not-quite-tiny-dfr), a customizable
 Touch Bar daemon for Apple T2 Macs. The patch was made on a MacBook Pro 15,1.
 
