@@ -1,0 +1,1780 @@
+diff --git a/etc/systemd/system/not-quite-tiny-dfr.service b/etc/systemd/system/not-quite-tiny-dfr.service
+index 89770fd..f567d14 100644
+--- a/etc/systemd/system/not-quite-tiny-dfr.service
++++ b/etc/systemd/system/not-quite-tiny-dfr.service
+@@ -1,16 +1,27 @@
+ [Unit]
+-Description=not-quite-tiny-dfr Touch Bar daemon (T1)
+-# Must run after the iBridge config switch so /dev/dri/card0 exists.
+-After=ibridge-config-switch.service systemd-logind.service systemd-user-sessions.service
+-Requires=ibridge-config-switch.service
++Description=not-quite-tiny-dfr customizable Touch Bar daemon (Apple T2 and Silicon Macs)
++# Order after logind so seat0 user detection works; no device-unit deps -- the
++# daemon scans /dev/dri itself and Restart=always covers the device not being
++# ready yet. The udev rule also SYSTEMD_WANTS this on Touch Bar hotplug.
++# T1 Macs also need the iBridge USB config switch first. Ordering only (no
++# Requires=): on T2/Apple Silicon that unit doesn't exist, and a hard
++# dependency on it would keep the daemon from ever starting.
++After=systemd-logind.service systemd-user-sessions.service ibridge-config-switch.service
+ 
+ [Service]
++# If the daemon starts before anyone logs in (so logind has no seat0 session
++# yet), set the target user explicitly so ~/.config is found, e.g.:
++# Environment=NOT_QUITE_TINY_DFR_USER=alice
++# Skips loginctl polling for the target user.
++Environment=NOT_QUITE_TINY_DFR_USER=alice
+ ExecStart=/usr/bin/not-quite-tiny-dfr
+ Restart=always
+ RestartSec=2
+ 
+ NoNewPrivileges=true
+ ProtectSystem=strict
++# read-only (not true) so the daemon can read the per-user config in
++# ~/.config/not-quite-tiny-dfr after dropping to the logged-in user.
+ ProtectHome=read-only
+ PrivateTmp=true
+ PrivateIPC=true
+@@ -18,7 +29,13 @@ ProtectKernelTunables=true
+ ProtectKernelModules=true
+ ProtectKernelLogs=true
+ ProtectControlGroups=strict
++# AF_INET/AF_INET6 are allowed so command widgets can reach the network
++# (e.g. a weather-API script). Widgets run arbitrary commands as your user --
++# only use scripts you trust. Home stays read-only; /tmp is private+writable.
+ RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
++# Writable /var/cache/not-quite-tiny-dfr, exported as $CACHE_DIRECTORY, so
++# widget scripts can persist caches despite the read-only home; the daemon
++# chowns it to the logged-in user when it drops privileges.
+ CacheDirectory=not-quite-tiny-dfr
+ RestrictNamespaces=true
+ RestrictSUIDSGID=true
+diff --git a/src/backlight.rs b/src/backlight.rs
+index 32b2174..3b34fd4 100644
+--- a/src/backlight.rs
++++ b/src/backlight.rs
+@@ -13,6 +13,8 @@ use std::{
+     time::Instant,
+ };
+ 
++// Fallback when the display backlight's max_brightness can't be read (the
++// Apple Silicon panel's range). T2 gmux_backlight goes up to 65535.
+ const MAX_DISPLAY_BRIGHTNESS: u32 = 509;
+ const MAX_TOUCH_BAR_BRIGHTNESS: u32 = 255;
+ const DIMMED_BRIGHTNESS: u32 = 1;
+@@ -95,8 +97,21 @@ fn find_display_backlight() -> Result<PathBuf> {
+     Err(anyhow!("No Built-in Retina Display backlight device found"))
+ }
+ 
+-fn set_backlight(mut file: &File, value: u32) {
+-    file.write_all(format!("{}\n", value).as_bytes()).unwrap();
++fn set_backlight(file: &mut File, path: &Path, value: u32) {
++    // The appletb backlight can briefly reject writes around suspend/resume
++    // (the old handle may go stale); reopen once and retry, otherwise log and
++    // try again on the next change instead of crashing the daemon.
++    let line = format!("{}\n", value);
++    if file.write_all(line.as_bytes()).is_ok() {
++        return;
++    }
++    match OpenOptions::new().write(true).open(path) {
++        Ok(mut f) => match f.write_all(line.as_bytes()) {
++            Ok(()) => *file = f,
++            Err(e) => eprintln!("Failed to set Touch Bar backlight to {value}: {e}"),
++        },
++        Err(e) => eprintln!("Failed to reopen Touch Bar backlight: {e}"),
++    }
+ }
+ 
+ /// Best-effort: turn the Touch Bar backlight on. Used by the post-crash
+@@ -114,7 +129,9 @@ pub struct BacklightManager {
+     current_bl: u32,
+     lid_state: SwitchState,
+     bl_file: File,
++    bl_file_path: PathBuf,
+     display_bl_path: Option<PathBuf>,
++    display_max_bl: u32,
+     // Index into SOFT_DIM_FACTORS, moved by the TouchBarBrightness buttons.
+     // Not persisted across daemon restarts.
+     soft_dim_step: usize,
+@@ -133,17 +150,23 @@ impl BacklightManager {
+         let display_bl_path = find_display_backlight()
+             .inspect_err(|e| eprintln!("Failed to find display backlight sysfs path: {e}"))
+             .ok();
+-        let bl_file = OpenOptions::new()
+-            .write(true)
+-            .open(bl_path.join("brightness"))
+-            .unwrap();
++        let display_max_bl = display_bl_path
++            .as_ref()
++            .and_then(|p| fs::read_to_string(p.join("max_brightness")).ok())
++            .and_then(|s| s.trim().parse::<u32>().ok())
++            .filter(|&m| m > 0)
++            .unwrap_or(MAX_DISPLAY_BRIGHTNESS);
++        let bl_file_path = bl_path.join("brightness");
++        let bl_file = OpenOptions::new().write(true).open(&bl_file_path).unwrap();
+         BacklightManager {
+             bl_file,
++            bl_file_path,
+             lid_state: SwitchState::Off,
+             max_bl: read_attr(&bl_path, "max_brightness"),
+             current_bl: read_attr(&bl_path, "brightness"),
+             last_active: Instant::now(),
+             display_bl_path,
++            display_max_bl,
+             soft_dim_step: 0,
+             soft_dim_current: 1.0,
+             soft_dim_anim_ts: Instant::now(),
+@@ -152,8 +175,8 @@ impl BacklightManager {
+             dim_last_repeat: Instant::now(),
+         }
+     }
+-    fn display_to_touchbar(display: u32, active_brightness: u32) -> u32 {
+-        let normalized = display as f64 / MAX_DISPLAY_BRIGHTNESS as f64;
++    fn display_to_touchbar(display: u32, display_max: u32, active_brightness: u32) -> u32 {
++        let normalized = (display as f64 / display_max as f64).min(1.0);
+         // Add one so that the touch bar does not turn off
+         let adjusted = (normalized.powf(0.5) * active_brightness as f64) as u32 + 1;
+         adjusted.min(MAX_TOUCH_BAR_BRIGHTNESS) // Clamp the value to the maximum allowed brightness
+@@ -223,19 +246,26 @@ impl BacklightManager {
+         } else if dim_ms > 0 && idle_ms >= dim_ms {
+             DIMMED_BRIGHTNESS
+         } else if cfg.adaptive_brightness {
+-            let brightness = if let Some(path) = &self.display_bl_path {
+-                read_attr(path, "brightness")
+-            } else {
+-                self.max_bl / 2
+-            };
+-            BacklightManager::display_to_touchbar(brightness, cfg.active_brightness)
++            // A transient read failure (e.g. gmux mid-resume) must not panic
++            // the daemon; treat it as half brightness for this tick.
++            let brightness = self
++                .display_bl_path
++                .as_ref()
++                .and_then(|p| fs::read_to_string(p.join("brightness")).ok())
++                .and_then(|s| s.trim().parse::<u32>().ok())
++                .unwrap_or(self.display_max_bl / 2);
++            BacklightManager::display_to_touchbar(
++                brightness,
++                self.display_max_bl,
++                cfg.active_brightness,
++            )
+         } else {
+             cfg.active_brightness
+         };
+         let new_bl = min(self.max_bl, target);
+         if self.current_bl != new_bl {
+             self.current_bl = new_bl;
+-            set_backlight(&self.bl_file, self.current_bl);
++            set_backlight(&mut self.bl_file, &self.bl_file_path, self.current_bl);
+         }
+     }
+     pub fn current_bl(&self) -> u32 {
+diff --git a/src/button.rs b/src/button.rs
+index d5993d2..f236fcc 100644
+--- a/src/button.rs
++++ b/src/button.rs
+@@ -16,7 +16,7 @@ use crate::{
+     SLIDER_KNOB_RADIUS, SLIDER_LOW_THRESHOLD, SLIDER_PAD, SLIDER_TRACK_HEIGHT, USER_ICON_DIR,
+ };
+ use anyhow::{anyhow, Result};
+-use cairo::{Antialias, Context, Format, ImageSurface};
++use cairo::{Antialias, Context, Format, ImageSurface, LinearGradient};
+ use chrono::{
+     format::{Item as ChronoItem, StrftimeItems},
+     Local, Locale,
+@@ -104,6 +104,18 @@ impl CachedSvg {
+         c.fill().unwrap();
+         c.restore().unwrap();
+     }
++
++    /// Like `render`, but paints the icon's shape in a single `color` (its
++    /// alpha used as a mask), for icons that follow a value-driven color.
++    pub(crate) fn render_tinted(&self, c: &Context, x: f64, y: f64, w: f64, h: f64, color: Color) {
++        c.push_group();
++        self.render(c, x, y, w, h);
++        let pattern = c.pop_group().unwrap();
++        c.save().unwrap();
++        color.set_source(c);
++        c.mask(&pattern).unwrap();
++        c.restore().unwrap();
++    }
+ }
+ 
+ pub(crate) struct BatteryImages {
+@@ -232,6 +244,45 @@ pub(crate) struct SliderState {
+     pub(crate) has_mute: bool,
+     /// The tap-to-expand track state.
+     pub(crate) expand: ExpandState,
++    /// While expanded, take the whole bar (SliderSolo).
++    pub(crate) solo: bool,
++    /// SliderGroup: solo sliders with the same name open together.
++    pub(crate) group: Option<String>,
++    /// Color stops over 0-100 (SliderColors); empty = the text color.
++    pub(crate) colors: Vec<Color>,
++}
++
++impl SliderState {
++    /// The icon for the control's state: the mute symbol while muted, the low
++    /// symbol below the threshold, else the default (each falling back to it).
++    pub(crate) fn current_icon(&self) -> Option<&CachedSvg> {
++        if self.muted {
++            self.muted_icon.as_ref().or(self.icon.as_ref())
++        } else if self.value < SLIDER_LOW_THRESHOLD {
++            self.low_icon.as_ref().or(self.icon.as_ref())
++        } else {
++            self.icon.as_ref()
++        }
++    }
++
++    /// The color for the current value, interpolated between the stops.
++    pub(crate) fn level_color(&self) -> Option<Color> {
++        let n = self.colors.len();
++        if n < 2 {
++            return self.colors.first().copied();
++        }
++        let pos = self.value.clamp(0, 100) as f64 / 100.0 * (n - 1) as f64;
++        let i = (pos.floor() as usize).min(n - 2);
++        let t = pos - i as f64;
++        let (a, b) = (self.colors[i], self.colors[i + 1]);
++        let mix = |x: f64, y: f64| x + (y - x) * t;
++        Some(Color {
++            r: mix(a.r, b.r),
++            g: mix(a.g, b.g),
++            b: mix(a.b, b.b),
++            a: mix(a.a, b.a),
++        })
++    }
+ }
+ 
+ /// The expanded view of an OnClick = Expand command widget: a second script
+@@ -285,6 +336,7 @@ pub(crate) struct Button {
+     pub(crate) bg_color: Option<Color>,
+     pub(crate) bg_color_active: Option<Color>,
+     pub(crate) text_color: Option<Color>,
++    pub(crate) font_size: Option<f64>,
+     /// Whether tapping shows the pressed (active) fill. Only buttons that
+     /// declare an `OnClick` light up on tap; others stay flat.
+     pub(crate) highlight_on_tap: bool,
+@@ -493,6 +545,7 @@ impl Button {
+         button.bg_color = bg_color;
+         button.bg_color_active = bg_color_active;
+         button.text_color = text_color;
++        button.font_size = cfg.font_size;
+         button
+     }
+     pub(crate) fn new_spacer() -> Button {
+@@ -506,6 +559,7 @@ impl Button {
+             bg_color: None,
+             bg_color_active: None,
+             text_color: None,
++            font_size: None,
+             highlight_on_tap: false,
+             tap_command: None,
+         }
+@@ -521,6 +575,7 @@ impl Button {
+             bg_color: None,
+             bg_color_active: None,
+             text_color: None,
++            font_size: None,
+             highlight_on_tap: false,
+             tap_command: None,
+         }
+@@ -550,6 +605,7 @@ impl Button {
+             bg_color: None,
+             bg_color_active: None,
+             text_color: None,
++            font_size: None,
+             highlight_on_tap: false,
+             tap_command,
+         }
+@@ -573,6 +629,7 @@ impl Button {
+             bg_color: None,
+             bg_color_active: None,
+             text_color: None,
++            font_size: None,
+             highlight_on_tap: false,
+             tap_command: None,
+         }
+@@ -639,6 +696,7 @@ impl Button {
+             bg_color: None,
+             bg_color_active: None,
+             text_color: None,
++            font_size: None,
+             highlight_on_tap: false,
+             tap_command: None,
+         }
+@@ -654,6 +712,9 @@ impl Button {
+         expanded_stretch: usize,
+         icon_size: i32,
+         has_mute: bool,
++        solo: bool,
++        group: Option<String>,
++        colors: Vec<Color>,
+     ) -> Button {
+         let icon = icon.map(|i| Self::load_battery_image(i, theme.as_ref()));
+         let muted_icon = muted_icon.map(|i| Self::load_battery_image(i, theme.as_ref()));
+@@ -671,12 +732,16 @@ impl Button {
+                 muted: false,
+                 has_mute,
+                 expand: ExpandState::new(base_stretch, expanded_stretch),
++                solo,
++                group,
++                colors,
+             }),
+             icon_width: icon_size as f64,
+             icon_height: icon_size as f64,
+             bg_color: None,
+             bg_color_active: None,
+             text_color: None,
++            font_size: None,
+             highlight_on_tap: false,
+             tap_command: None,
+         }
+@@ -713,6 +778,7 @@ impl Button {
+             bg_color: None,
+             bg_color_active: None,
+             text_color: None,
++            font_size: None,
+             highlight_on_tap: false,
+             tap_command: None,
+         }
+@@ -748,6 +814,7 @@ impl Button {
+             bg_color: None,
+             bg_color_active: None,
+             text_color: None,
++            font_size: None,
+             highlight_on_tap: false,
+             tap_command: None,
+         }
+@@ -783,6 +850,7 @@ impl Button {
+             bg_color: None,
+             bg_color_active: None,
+             text_color: None,
++            font_size: None,
+             highlight_on_tap: false,
+             tap_command: None,
+         }
+@@ -815,6 +883,7 @@ impl Button {
+             bg_color: None,
+             bg_color_active: None,
+             text_color: None,
++            font_size: None,
+             highlight_on_tap: false,
+             tap_command: None,
+         }
+@@ -845,6 +914,21 @@ impl Button {
+         match &self.image {
+             ButtonImage::Text(text) => {
+                 let layout = text_layout(c, style, text);
++                if let Some(px) = self.font_size {
++                    let mut font = style.font.clone();
++                    font.set_absolute_size(px * pango::SCALE as f64);
++                    layout.set_font_description(Some(&font));
++                    // Center the glyphs themselves: lowercase text sits low in
++                    // the line box, which shows at a larger size.
++                    let (ink, _) = layout.pixel_extents();
++                    c.move_to(
++                        button_left_edge
++                            + (button_width as f64 / 2.0 - (ink.x() + ink.width() / 2) as f64).round(),
++                        y_shift + (height as f64 / 2.0 - (ink.y() + ink.height() / 2) as f64).round(),
++                    );
++                    pangocairo::functions::show_layout(c, &layout);
++                    return;
++                }
+                 show_layout_centered(c, &layout, height, button_left_edge, button_width, y_shift);
+             }
+             ButtonImage::Svg(svg) => {
+@@ -935,17 +1019,10 @@ impl Button {
+                 show_layout_centered(c, &layout, height, button_left_edge, button_width, y_shift);
+             }
+             ButtonImage::Slider(s) => {
+-                let color = self.text_color.unwrap_or(style.text_color);
+-                // The icon reflects the control's state: the mute symbol while
+-                // muted, the low symbol below the threshold, else the default.
+-                // Each falls back to the default icon when not configured.
+-                let icon = if s.muted {
+-                    s.muted_icon.as_ref().or(s.icon.as_ref())
+-                } else if s.value < SLIDER_LOW_THRESHOLD {
+-                    s.low_icon.as_ref().or(s.icon.as_ref())
+-                } else {
+-                    s.icon.as_ref()
+-                };
++                // Muted falls back to the plain text color (the fill dims as usual).
++                let level = if s.muted { None } else { s.level_color() };
++                let color = level.or(self.text_color).unwrap_or(style.text_color);
++                let icon = s.current_icon();
+                 // Icon x glides between centered (collapsed) and the left cap
+                 // (expanded) with the expand progress, so it tracks the width
+                 // instead of snapping when the animation ends.
+@@ -956,7 +1033,10 @@ impl Button {
+                 let icon_y = y_shift + ((height as f64 - self.icon_height) / 2.0).round();
+                 let draw_icon = |c: &Context| {
+                     if let Some(svg) = icon {
+-                        svg.render(c, icon_x, icon_y, self.icon_width, self.icon_height);
++                        match level {
++                            Some(lc) => svg.render_tinted(c, icon_x, icon_y, self.icon_width, self.icon_height, lc),
++                            None => svg.render(c, icon_x, icon_y, self.icon_width, self.icon_height),
++                        }
+                     }
+                 };
+                 // The expanded look also plays through the collapse animation,
+@@ -979,17 +1059,27 @@ impl Button {
+                 // so the bar dissolves instead of just shrinking; opening stays
+                 // fully opaque.
+                 let track_alpha = if s.expand.expanded { 1.0 } else { p };
+-                Color {
+-                    a: color.a * 0.25 * track_alpha,
+-                    ..color
+-                }
+-                .set_source(c);
++                // With SliderColors the track and fill show every stop as a
++                // left-to-right gradient; otherwise one flat color.
++                let set_track_source = |alpha: f64| {
++                    if level.is_some() && s.colors.len() >= 2 {
++                        let g = LinearGradient::new(track_left, 0.0, track_left + track_width, 0.0);
++                        let last = (s.colors.len() - 1) as f64;
++                        for (k, stop) in s.colors.iter().enumerate() {
++                            g.add_color_stop_rgba(k as f64 / last, stop.r, stop.g, stop.b, stop.a * alpha);
++                        }
++                        c.set_source(&g).unwrap();
++                    } else {
++                        Color {
++                            a: color.a * alpha,
++                            ..color
++                        }
++                        .set_source(c);
++                    }
++                };
++                set_track_source(0.25 * track_alpha);
+                 capsule(c, track_left, track_y, track_width, SLIDER_TRACK_HEIGHT);
+-                Color {
+-                    a: color.a * track_alpha,
+-                    ..color
+-                }
+-                .set_source(c);
++                set_track_source(track_alpha);
+                 if track_width <= 2.0 * SLIDER_KNOB_RADIUS {
+                     return; // too narrow (mid-animation) for a handle yet
+                 }
+@@ -1003,6 +1093,12 @@ impl Button {
+                 if fill > 0.0 {
+                     capsule(c, track_left, track_y, fill, SLIDER_TRACK_HEIGHT);
+                 }
++                // The handle takes the color at the current value.
++                Color {
++                    a: color.a * track_alpha,
++                    ..color
++                }
++                .set_source(c);
+                 c.arc(
+                     cx,
+                     y_shift + height as f64 / 2.0,
+@@ -1022,7 +1118,11 @@ impl Button {
+                     match icon {
+                         Some(svg) => {
+                             let (text_width, text_height) = layout.pixel_size();
+-                            let icon_sz = DEFAULT_ICON_SIZE as f64;
++                            let icon_sz = if self.icon_width > 0.0 {
++                                self.icon_width
++                            } else {
++                                DEFAULT_ICON_SIZE as f64
++                            };
+                             let gap = if text.is_empty() { 0.0 } else { BATTERY_ICON_TEXT_GAP };
+                             let group = icon_sz + gap + text_width as f64;
+                             let x = button_left_edge
+diff --git a/src/config.rs b/src/config.rs
+index 5a6244b..45ddc23 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -309,6 +309,8 @@ pub struct ButtonConfig {
+     pub color: Option<Color>,
+     pub color_active: Option<Color>,
+     pub text_color: Option<Color>,
++    // Text size in px for this button only (overrides Style.FontSize).
++    pub font_size: Option<f64>,
+     // A command widget: run this shell command every `interval` seconds and show
+     // its stdout (JSON `{"text","color"}` or plain text). Takes precedence over
+     // Text/Icon/etc. when set.
+@@ -329,6 +331,15 @@ pub struct ButtonConfig {
+     pub slider_mute_icon: Option<String>,
+     pub slider_low_icon: Option<String>,
+     pub slider_stretch: Option<usize>,
++    // `slider_solo`: while expanded, the slider takes the whole bar (every
++    // other non-pinned button is hidden) instead of squeezing its neighbours.
++    // `slider_colors`: color stops spread evenly over 0-100; the icon, fill and
++    // handle take the color interpolated at the current value.
++    pub slider_solo: Option<bool>,
++    // `slider_group`: solo sliders sharing a group name open and close
++    // together, side by side, so one tap shows the whole set.
++    pub slider_group: Option<String>,
++    pub slider_colors: Option<Vec<Color>>,
+     // A media widget: shows transport controls (previous / play-pause / next)
+     // that, while a player is running, join into a panel backed by the album
+     // cover with the track title and artist. Driven by playerctl (MPRIS); taps
+@@ -421,6 +432,7 @@ fn esc_button() -> ButtonConfig {
+         color: None,
+         color_active: None,
+         text_color: None,
++        font_size: None,
+         command: None,
+         interval: None,
+         slider_get: None,
+@@ -429,6 +441,9 @@ fn esc_button() -> ButtonConfig {
+         slider_mute_icon: None,
+         slider_low_icon: None,
+         slider_stretch: None,
++        slider_solo: None,
++        slider_group: None,
++        slider_colors: None,
+         on_click: Some(OnClick::Action),
+         expand_command: None,
+         expand_stretch: None,
+@@ -471,6 +486,7 @@ fn error_layer(message: &str) -> FunctionLayer {
+             color: None,
+             color_active: None,
+             text_color: None,
++            font_size: None,
+             command: None,
+             interval: None,
+             slider_get: None,
+@@ -479,6 +495,9 @@ fn error_layer(message: &str) -> FunctionLayer {
+             slider_mute_icon: None,
+             slider_low_icon: None,
+             slider_stretch: None,
++            slider_solo: None,
++        slider_group: None,
++            slider_colors: None,
+             on_click: None,
+             expand_command: None,
+             expand_stretch: None,
+@@ -844,6 +863,7 @@ impl ConfigManager {
+         &mut self,
+         cfg: &mut Config,
+         layers: &mut Vec<FunctionLayer>,
++        before_reload: &mut dyn FnMut(&mut Vec<FunctionLayer>),
+     ) -> Option<Widgets> {
+         // Pick up directories that did not exist when we last tried to watch
+         // them (e.g. the user just created ~/.config/not-quite-tiny-dfr/).
+@@ -856,7 +876,7 @@ impl ConfigManager {
+         }
+         let event_reload = match self.inotify_fd.read_events() {
+             Err(Errno::EAGAIN) => None,
+-            r => self.handle_events(cfg, layers, r),
++            r => self.handle_events(cfg, layers, r, before_reload),
+         };
+         if event_reload.is_some() {
+             return event_reload;
+@@ -864,6 +884,7 @@ impl ConfigManager {
+         // A watched file appearing is itself a change: load it now rather than
+         // waiting for the next write to it.
+         if newly_armed {
++            before_reload(layers);
+             let parts = self.load_config();
+             *cfg = parts.0;
+             *layers = parts.1;
+@@ -877,6 +898,7 @@ impl ConfigManager {
+         cfg: &mut Config,
+         layers: &mut Vec<FunctionLayer>,
+         evts: Result<Vec<InotifyEvent>, Errno>,
++        before_reload: &mut dyn FnMut(&mut Vec<FunctionLayer>),
+     ) -> Option<Widgets> {
+         let evts = match evts {
+             Ok(evts) => evts,
+@@ -904,6 +926,7 @@ impl ConfigManager {
+         if !reload {
+             return None;
+         }
++        before_reload(layers);
+         let parts = load_config(&self.cfg_paths, self.width, self.height);
+         *cfg = parts.0;
+         *layers = parts.1;
+diff --git a/src/display.rs b/src/display.rs
+index f1c783a..eb331e6 100644
+--- a/src/display.rs
++++ b/src/display.rs
+@@ -66,6 +66,10 @@ fn find_prop_id<T: ResourceHandle>(
+ 
+ fn try_open_card(path: &Path) -> Result<DrmBackend> {
+     let card = Card::open(path)?;
++    let driver = card.get_driver()?;
++    if driver.name().to_string_lossy() != "appletbdrm" {
++        return Err(anyhow!("not an appletbdrm device"));
++    }
+     card.set_client_capability(ClientCapability::UniversalPlanes, true)?;
+     card.set_client_capability(ClientCapability::Atomic, true)?;
+     card.acquire_master_lock()?;
+@@ -74,7 +78,7 @@ fn try_open_card(path: &Path) -> Result<DrmBackend> {
+     let coninfo = res
+         .connectors()
+         .iter()
+-        .flat_map(|con| card.get_connector(*con, true))
++        .flat_map(|con| card.get_connector(*con, false))
+         .collect::<Vec<_>>();
+     let crtcinfo = res
+         .crtcs()
+diff --git a/src/main.rs b/src/main.rs
+index 8f49d42..5dbfa13 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -8,7 +8,7 @@ use input::{
+         touch::{TouchEvent, TouchEventPosition, TouchEventSlot, TouchEventTrait},
+         Event, EventTrait,
+     },
+-    Device as InputDevice, Libinput,
++    Device as InputDevice, DeviceCapability, Libinput,
+ };
+ use input_linux::{uinput::UInputHandle, Key};
+ use nix::{
+@@ -68,7 +68,7 @@ pub(crate) const DEFAULT_ICON_SIZE: i32 = 48;
+ /// Gap in px between the battery icon and its percentage text ("both" mode).
+ pub(crate) const BATTERY_ICON_TEXT_GAP: f64 = 8.0;
+ /// How long an expanded slider sits untouched before collapsing back.
+-pub(crate) const SLIDER_COLLAPSE: Duration = Duration::from_secs(3);
++pub(crate) const SLIDER_COLLAPSE: Duration = Duration::from_secs(2);
+ /// Horizontal padding inside a slider button (around the icon and track), and
+ /// the track's height/corner rounding.
+ pub(crate) const SLIDER_PAD: f64 = 14.0;
+@@ -96,9 +96,15 @@ pub(crate) const MEDIA_TEXT_VPAD: f64 = 3.0;
+ /// Extra space between the title and artist lines (added to their natural line
+ /// boxes; negative tightens them).
+ pub(crate) const MEDIA_TEXT_GAP: f64 = -1.0;
+-pub(crate) const SLIDER_TRACK_HEIGHT: f64 = 6.0;
++pub(crate) const SLIDER_TRACK_HEIGHT: f64 = 18.0;
+ /// Radius of the slider's drag handle.
+-pub(crate) const SLIDER_KNOB_RADIUS: f64 = 10.0;
++/// The reading shown beside an open solo slider: icon size, icon-to-digits
++/// gap, digit height as a share of the bar, and extra horizontal stretch.
++pub(crate) const SOLO_LABEL_ICON: f64 = 52.0;
++pub(crate) const SOLO_LABEL_ICON_GAP: f64 = 16.0;
++pub(crate) const SOLO_LABEL_HEIGHT: f64 = 0.62;
++pub(crate) const SOLO_LABEL_WIDEN: f64 = 1.6;
++pub(crate) const SLIDER_KNOB_RADIUS: f64 = 14.0;
+ /// Slots an expanded slider spans when the config sets no SliderStretch.
+ const DEFAULT_SLIDER_STRETCH: usize = 2;
+ /// How often an OnClick = Expand widget's script polls in the background, so a
+@@ -243,6 +249,50 @@ const MAX_ANIM_DT: f64 = 0.05;
+ const LAYER_SWIPE_MIN_VELOCITY: f64 = 300.0;
+ 
+ /// What one finger on the bar is currently doing.
++/// Tallies for the spinning-loop self-diagnosis (see `WakeStats::report`).
++#[derive(Default)]
++struct WakeStats {
++    since: Option<Instant>,
++    loops: u32,
++    timeouts: u32,
++    /// Wakes per epoll source: input main, input touch bar, config, udev, widget wake, frame timer.
++    fd: [u32; 6],
++    pending: u32,
++    /// Why a frame was pending: scroll, slider, media, complete redraw, soft dim, dim held, changed button.
++    why: [u32; 7],
++    frames: u32,
++    heartbeats: u32,
++}
++
++impl WakeStats {
++    const WINDOW: Duration = Duration::from_secs(10);
++    /// Loops per second above which the window gets logged; an idle bar
++    /// wakes a few times a second (clock, heartbeat).
++    const ALERT_RATE: u32 = 30;
++
++    fn report(&mut self, next_timeout_ms: i32) {
++        let since = *self.since.get_or_insert_with(Instant::now);
++        if since.elapsed() < Self::WINDOW {
++            return;
++        }
++        if self.loops > Self::ALERT_RATE * Self::WINDOW.as_secs() as u32 {
++            println!(
++                "busy loop: {} wakes/10s (timeout {}, input {}/{}, cfg {}, udev {}, widget {}, frame {}); \
++                 pending {} (scroll {}, slider {}, media {}, redraw {}, dim {}, dimheld {}, changed {}); \
++                 frames {}, heartbeats {}, next timeout {} ms",
++                self.loops, self.timeouts, self.fd[0], self.fd[1], self.fd[2], self.fd[3],
++                self.fd[4], self.fd[5], self.pending, self.why[0], self.why[1], self.why[2],
++                self.why[3], self.why[4], self.why[5], self.why[6], self.frames,
++                self.heartbeats, next_timeout_ms,
++            );
++        }
++        *self = WakeStats {
++            since: Some(Instant::now()),
++            ..Default::default()
++        };
++    }
++}
++
+ #[derive(Clone, Copy)]
+ enum TouchState {
+     /// Holding an activated button (its key is down until release).
+@@ -279,6 +329,18 @@ enum TouchState {
+ }
+ 
+ impl TouchState {
++    /// The layer and button this touch refers to, if any.
++    fn target(&self) -> Option<(usize, Option<usize>)> {
++        match *self {
++            TouchState::Held { layer, btn } | TouchState::SliderDrag { layer, btn } => {
++                Some((layer, Some(btn)))
++            }
++            TouchState::Pending { layer, btn, .. } => Some((layer, btn)),
++            TouchState::Scroll { layer, .. } => Some((layer, None)),
++            TouchState::LayerSwipe { .. } => None,
++        }
++    }
++
+     /// Short label for NQTD_TOUCH_LOG diagnostics.
+     fn name(&self) -> &'static str {
+         match self {
+@@ -501,6 +563,9 @@ pub struct FunctionLayer {
+     pinned_count: usize,
+     /// Virtual slots occupied by the pinned buttons.
+     pinned_slots: usize,
++    /// Each button's configured slots (its collapsed width for expandables),
++    /// so relayout can restore buttons a solo slider squeezed to zero.
++    base_stretches: Vec<usize>,
+     /// Whether the pinned buttons also hold still during a layer swipe
+     /// (PinnedIgnoreLayerSwipe).
+     pin_swipe: bool,
+@@ -558,6 +623,33 @@ fn slide_params(
+ /// indices, so they must rotate the same way or a finger keeps acting on
+ /// whichever layer slid into its old index (e.g. releasing its held key on
+ /// the wrong layer's button, or scrolling the wrong band).
++/// Drop every tracked touch, releasing held keys and clearing the pressed look
++/// (lost Up events, device removal and layout reloads must not leave keys stuck).
++fn release_all<K, F>(
++    touches: &mut HashMap<K, TouchState>,
++    layers: &mut [FunctionLayer],
++    uinput: &mut UInputHandle<F>,
++) where
++    F: AsRawFd,
++{
++    for (_, state) in touches.drain() {
++        let Some((layer, Some(btn))) = state.target() else {
++            continue;
++        };
++        let Some(button) = layers.get_mut(layer).and_then(|l| l.buttons.get_mut(btn)).map(|b| &mut b.1) else {
++            continue;
++        };
++        if matches!(state, TouchState::Held { .. }) {
++            button.set_active(uinput, false);
++        } else {
++            button.set_visual_active(false);
++            if let ButtonImage::Media(m) = &mut button.image {
++                m.pressed = None;
++            }
++        }
++    }
++}
++
+ fn rotate_touch_layers<K>(touches: &mut HashMap<K, TouchState>, n: usize, left: bool) {
+     for state in touches.values_mut() {
+         match state {
+@@ -681,6 +773,12 @@ impl FunctionLayer {
+     /// (they never change); each expandable contributes its current width.
+     fn relayout(&mut self) {
+         let old_count = self.virtual_button_count;
++        // An open solo slider hides every other non-pinned button, keeping
++        // its own SliderStretch width: the bar keeps its collapsed slot count
++        // and the leftover goes to a hidden neighbour (drawn as empty space),
++        // the one before it when there is one, so the slider sits at the right.
++        let solo = self.open_solo();
++        let group = self.solo_members();
+         let stretches: Vec<usize> = (0..self.buttons.len())
+             .map(|i| {
+                 let next = if i + 1 < self.buttons.len() {
+@@ -688,12 +786,34 @@ impl FunctionLayer {
+                 } else {
+                     old_count
+                 };
++                if solo.is_some() && !group.contains(&i) && i >= self.pinned_count {
++                    return 0;
++                }
+                 match self.buttons[i].1.expand_state() {
+                     Some(e) => e.current_stretch(),
+-                    None => next - self.buttons[i].0,
++                    None => self
++                        .base_stretches
++                        .get(i)
++                        .copied()
++                        .unwrap_or(next - self.buttons[i].0),
+                 }
+             })
+             .collect();
++        let gap = match solo {
++            Some(_) if self.base_stretches.len() == self.buttons.len() => self
++                .base_stretches
++                .iter()
++                .sum::<usize>()
++                .saturating_sub(stretches.iter().sum()),
++            _ => 0,
++        };
++        let mut stretches = stretches;
++        if let (Some(&si), Some(&last)) = (group.first(), group.last()) {
++            let filler = if si > self.pinned_count { si - 1 } else { last + 1 };
++            if let Some(f) = stretches.get_mut(filler) {
++                *f += gap;
++            }
++        }
+         let mut acc = 0;
+         for (i, (idx, _)) in self.buttons.iter_mut().enumerate() {
+             *idx = acc;
+@@ -709,22 +829,92 @@ impl FunctionLayer {
+         };
+     }
+ 
++    /// The index of the expanded SliderSolo slider, if one is open.
++    fn open_solo(&self) -> Option<usize> {
++        self.buttons.iter().position(|(_, b)| {
++            matches!(&b.image, ButtonImage::Slider(s) if s.solo && s.expand.expanded)
++        })
++    }
++
++    /// Button `i` and the solo sliders sharing its SliderGroup, in bar order
++    /// (just `i` when it has no group).
++    fn group_of(&self, i: usize) -> Vec<usize> {
++        let group = match self.buttons.get(i).map(|(_, b)| &b.image) {
++            Some(ButtonImage::Slider(s)) if s.solo => s.group.clone(),
++            _ => None,
++        };
++        let Some(g) = group else { return vec![i] };
++        (0..self.buttons.len())
++            .filter(|&j| {
++                matches!(&self.buttons[j].1.image,
++                    ButtonImage::Slider(s) if s.solo && s.group.as_ref() == Some(&g))
++            })
++            .collect()
++    }
++
++    /// The buttons an open solo slider keeps on the bar: it and its group.
++    fn solo_members(&self) -> Vec<usize> {
++        self.open_solo().map(|s| self.group_of(s)).unwrap_or_default()
++    }
++
++    /// The group member whose reading the solo label shows: the one touched
++    /// last.
++    fn solo_label_slider(&self) -> Option<usize> {
++        self.solo_members().into_iter().max_by_key(|&j| {
++            self.buttons[j].1.expand_state().map(|e| e.last_interaction)
++        })
++    }
++
++    /// Whether button `i` is hidden behind an open solo slider.
++    /// A changed button that the next frame would actually paint. Buttons
++    /// hidden behind an open solo slider keep their mark for the redraw when
++    /// it closes, but must not hold a frame pending meanwhile: the bar redrew
++    /// at 60 fps for as long as a volume/brightness slider stayed open.
++    fn has_visible_change(&self) -> bool {
++        (0..self.buttons.len()).any(|i| self.buttons[i].1.changed && !self.hidden_by_solo(i))
++    }
++
++    fn hidden_by_solo(&self, i: usize) -> bool {
++        i >= self.pinned_count
++            && self.open_solo().is_some()
++            && !self.solo_members().contains(&i)
++    }
++
+     /// Expand or collapse an expandable button (slider or OnClick = Expand
+     /// command), returning whether anything changed (the caller then forces a
+     /// complete redraw: the layout shifted).
+     fn set_expanded(&mut self, btn: usize, expanded: bool) -> bool {
+-        let Some((_, button)) = self.buttons.get_mut(btn) else {
+-            return false;
+-        };
+-        let Some(e) = button.expand_state_mut() else {
+-            return false;
+-        };
+-        if !e.set_expanded(expanded) {
++        if btn >= self.buttons.len() {
+             return false;
+         }
+-        button.changed = true;
+-        self.relayout();
+-        true
++        let mut any = false;
++        for j in self.group_of(btn) {
++            let button = &mut self.buttons[j].1;
++            let Some(e) = button.expand_state_mut() else {
++                continue;
++            };
++            if !e.set_expanded(expanded) {
++                continue;
++            }
++            // A solo slider swaps the whole bar at once: no width animation.
++            if let ButtonImage::Slider(s) = &mut button.image {
++                if s.solo {
++                    s.expand.anim = None;
++                }
++            }
++            // The tapped one is touched last, so the label shows its reading.
++            if j != btn {
++                if let Some(e) = button.expand_state_mut() {
++                    e.last_interaction -= Duration::from_millis(1);
++                }
++            }
++            button.changed = true;
++            any = true;
++        }
++        if any {
++            self.relayout();
++        }
++        any
+     }
+ 
+     /// The in-flight expand/collapse animation, as (button index, how many
+@@ -914,7 +1104,8 @@ impl FunctionLayer {
+             .position(|(start, _)| *start > slot)
+             .unwrap_or(self.buttons.len())
+             - 1;
+-        Some(idx)
++        // Hidden behind an open solo slider: nothing there to hit.
++        (!self.hidden_by_solo(idx)).then_some(idx)
+     }
+ 
+     #[allow(clippy::too_many_arguments)]
+@@ -949,7 +1140,10 @@ impl FunctionLayer {
+             .scan(&mut virtual_button_count, |state, mut cfg| {
+                 let i = **state;
+                 let mut stretch = cfg.stretch.unwrap_or(1);
+-                if stretch < 1 {
++                // A grouped solo slider may take no room while closed: it then
++                // appears only inside its open group.
++                let tucked = cfg.slider_group.is_some() && cfg.slider_solo == Some(true);
++                if stretch < 1 && !tucked {
+                     println!("Stretch value must be at least 1, setting to 1.");
+                     stretch = 1;
+                 }
+@@ -986,6 +1180,9 @@ impl FunctionLayer {
+                         cfg.slider_stretch.unwrap_or(DEFAULT_SLIDER_STRETCH),
+                         cfg.icon_width.unwrap_or(default_icon_size),
+                         has_mute,
++                        cfg.slider_solo.unwrap_or(false),
++                        cfg.slider_group.take(),
++                        cfg.slider_colors.take().unwrap_or_default(),
+                     )
+                 } else if cfg.media == Some(true) {
+                     let tap_command = match cfg.on_click.take() {
+@@ -1050,15 +1247,28 @@ impl FunctionLayer {
+                         Some(OnClick::Command(c)) => Some(c),
+                         _ => None,
+                     };
+-                    Button::new_command(
++                    let mut b = Button::new_command(
+                         id,
+                         std::mem::take(&mut cfg.action),
+                         cfg.theme.take(),
+                         expand,
+                         tap_command,
+-                    )
++                    );
++                    // IconWidth/IconHeight resize the script's icon (0 = default).
++                    if let Some(w) = cfg.icon_width {
++                        b.icon_width = w as f64;
++                        b.icon_height = cfg.icon_height.unwrap_or(w) as f64;
++                    }
++                    b
+                 } else {
+-                    Button::with_config(cfg, default_icon_size)
++                    // OnClick = "shell command" works on plain Icon/Text buttons too.
++                    let tap_command = match cfg.on_click.take() {
++                        Some(OnClick::Command(c)) => Some(c),
++                        _ => None,
++                    };
++                    let mut b = Button::with_config(cfg, default_icon_size);
++                    b.tap_command = tap_command;
++                    b
+                 };
+                 button.highlight_on_tap = highlight_on_tap;
+                 Some((i, button))
+@@ -1072,7 +1282,14 @@ impl FunctionLayer {
+         } else {
+             virtual_button_count
+         };
++        let base_stretches = (0..buttons.len())
++            .map(|i| {
++                let next = buttons.get(i + 1).map_or(virtual_button_count, |b| b.0);
++                next - buttons[i].0
++            })
++            .collect();
+         FunctionLayer {
++            base_stretches,
+             displays_time,
+             displays_battery,
+             displays_cpu,
+@@ -1195,6 +1412,14 @@ impl FunctionLayer {
+                     self.virtual_button_count
+                 };
+                 let (start, button) = &mut self.buttons[i];
++                // A tucked slider (Stretch = 0) while closed: nothing to draw.
++                // Clear its mark anyway (opening it relayouts with a complete
++                // redraw): a mark nothing ever paints kept a frame pending
++                // forever -- the bar redrew at 60 fps on an idle desk.
++                if end <= *start {
++                    button.changed = false;
++                    continue;
++                }
+                 if !button.changed && !complete_redraw {
+                     continue;
+                 }
+@@ -1260,6 +1485,14 @@ impl FunctionLayer {
+                     self.virtual_button_count
+                 };
+                 let (start, button) = &mut self.buttons[i];
++                // A tucked slider (Stretch = 0) while closed: nothing to draw.
++                // Clear its mark anyway (opening it relayouts with a complete
++                // redraw): a mark nothing ever paints kept a frame pending
++                // forever -- the bar redrew at 60 fps on an idle desk.
++                if end <= *start {
++                    button.changed = false;
++                    continue;
++                }
+                 if !button.changed && !complete_redraw {
+                     continue;
+                 }
+@@ -1373,6 +1606,15 @@ impl FunctionLayer {
+             } else {
+                 self.virtual_button_count
+             };
++            // Hidden behind an open solo slider, or a tucked slider while
++            // closed: nothing to draw (its `changed` survives for the redraw).
++            if self.hidden_by_solo(i) {
++                continue;
++            }
++            if end <= self.buttons[i].0 {
++                self.buttons[i].1.changed = false;
++                continue;
++            }
+             let (start, button) = &mut self.buttons[i];
+             let start = *start;
+ 
+@@ -1439,6 +1681,67 @@ impl FunctionLayer {
+                 ));
+             }
+         }
++        // While a solo slider is open, the empty space after the pinned
++        // buttons shows its reading (icon + percent), centered.
++        if let (Some(si), Some(li)) = (self.open_solo(), self.solo_label_slider()) {
++            let left = (self.pinned_slots as f64 * (virtual_button_width + spacing)).floor()
++                + edge
++                + pixel_shift_x
++                + (pixel_shift_width / 2) as f64;
++            let right = (self.buttons[si].0 as f64 * (virtual_button_width + spacing)).floor()
++                + edge
++                + pixel_shift_x
++                + (pixel_shift_width / 2) as f64
++                - spacing;
++            if right > left {
++                set_background_source(&c, style, bg_shift);
++                c.rectangle(left, 0.0, right - left, height as f64);
++                c.fill().unwrap();
++                c.save().unwrap();
++                c.rectangle(left, 0.0, right - left, height as f64);
++                c.clip();
++                if let ButtonImage::Slider(s) = &self.buttons[li].1.image {
++                    let icon_sz = SOLO_LABEL_ICON;
++                    let color = (if s.muted { None } else { s.level_color() })
++                        .unwrap_or(style.text_color);
++                    // Big digits: scaled so their ink fills SOLO_LABEL_HEIGHT of
++                    // the bar, and stretched SOLO_LABEL_WIDEN times wider still.
++                    let layout = render::text_layout(&c, style, &format!("{}%", s.value));
++                    let (ink, _) = layout.pixel_extents();
++                    let sy = height as f64 * SOLO_LABEL_HEIGHT / ink.height().max(1) as f64;
++                    let sx = sy * SOLO_LABEL_WIDEN;
++                    let text_w = ink.width() as f64 * sx;
++                    let total = icon_sz + SOLO_LABEL_ICON_GAP + text_w;
++                    let mut x = left + (right - left - total) / 2.0;
++                    let icon_y = pixel_shift_y + ((height as f64 - icon_sz) / 2.0).round();
++                    if let Some(svg) = s.current_icon() {
++                        svg.render_tinted(&c, x.round(), icon_y, icon_sz, icon_sz, color);
++                    }
++                    x += icon_sz + SOLO_LABEL_ICON_GAP;
++                    color.set_source(&c);
++                    c.save().unwrap();
++                    c.translate(
++                        x - ink.x() as f64 * sx,
++                        pixel_shift_y + (height as f64 - ink.height() as f64 * sy) / 2.0
++                            - ink.y() as f64 * sy,
++                    );
++                    c.scale(sx, sy);
++                    c.move_to(0.0, 0.0);
++                    pangocairo::functions::show_layout(&c, &layout);
++                    c.restore().unwrap();
++                }
++                c.restore().unwrap();
++                if !complete_redraw {
++                    let w = width as f64;
++                    modified_regions.push(ClipRect::new(
++                        0,
++                        left.clamp(0.0, w) as u16,
++                        height as u16,
++                        right.clamp(0.0, w) as u16,
++                    ));
++                }
++            }
++        }
+         c.restore().unwrap();
+ 
+         modified_regions
+@@ -1520,6 +1823,9 @@ impl FunctionLayer {
+         } else {
+             self.virtual_button_count
+         };
++        if self.hidden_by_solo(i) || end <= start {
++            return None;
++        }
+ 
+         let left_edge = (start as f64 * (virtual_button_width + spacing)).floor() + edge;
+ 
+@@ -1537,14 +1843,17 @@ impl FunctionLayer {
+ /// Chown `dir` and everything under it to `uid:gid`; errors are ignored (the
+ /// worst case is a cache entry the user cannot overwrite).
+ fn chown_recursive(dir: &std::path::Path, uid: u32, gid: u32) {
+-    let _ = std::os::unix::fs::chown(dir, Some(uid), Some(gid));
+-    if let Ok(entries) = std::fs::read_dir(dir) {
+-        for entry in entries.flatten() {
+-            let path = entry.path();
+-            if path.is_dir() {
+-                chown_recursive(&path, uid, gid);
+-            } else {
+-                let _ = std::os::unix::fs::chown(&path, Some(uid), Some(gid));
++    let Ok(meta) = std::fs::symlink_metadata(dir) else {
++        return;
++    };
++    if meta.file_type().is_symlink() {
++        return;
++    }
++    let _ = std::os::unix::fs::lchown(dir, Some(uid), Some(gid));
++    if meta.is_dir() {
++        if let Ok(entries) = std::fs::read_dir(dir) {
++            for entry in entries.flatten() {
++                chown_recursive(&entry.path(), uid, gid);
+             }
+         }
+     }
+@@ -1594,6 +1903,9 @@ fn invert_crash_esc(drm: &mut DrmBackend, height: u16) {
+     let _ = drm.dirty(&[ClipRect::new(0, 0, height, CRASH_ESC_WIDTH_PX as u16)]);
+ }
+ 
++/// How long the crash screen stays up before the process exits for a restart.
++const EMERGENCY_TIMEOUT: Duration = Duration::from_secs(30);
++
+ /// After a crash: show the crash message and keep serving a bare-bones Esc key,
+ /// so a Mac without a physical Esc isn't left stuck (e.g. in a fullscreen app).
+ /// Everything here is best-effort -- we are already in a failure state.
+@@ -1624,21 +1936,26 @@ fn emergency_mode(drm: &mut DrmBackend, uinput: &mut UInputHandle<File>) -> ! {
+ 
+     let mut input_tb = Libinput::new_with_udev(Interface);
+     if input_tb.udev_assign_seat("seat-touchbar").is_err() {
+-        loop {
+-            thread::sleep(Duration::from_secs(3600));
+-        }
++        thread::sleep(EMERGENCY_TIMEOUT);
++        std::process::exit(1);
+     }
+     let epoll = match Epoll::new(EpollCreateFlags::empty()) {
+         Ok(e) => e,
+-        Err(_) => loop {
+-            thread::sleep(Duration::from_secs(3600));
+-        },
++        Err(_) => {
++            thread::sleep(EMERGENCY_TIMEOUT);
++            std::process::exit(1);
++        }
+     };
+     let _ = epoll.add(input_tb.as_fd(), EpollEvent::new(EpollFlags::EPOLLIN, 0));
+     let esc_action = vec![ButtonAction::Key(Key::Esc)];
+     let mut esc_slots = HashSet::new();
++    let started = Instant::now();
+     loop {
+-        let _ = epoll.wait(&mut [EpollEvent::new(EpollFlags::EPOLLIN, 0)], 60_000u16);
++        // Exit so systemd's Restart= brings the daemon back after a panic.
++        if started.elapsed() >= EMERGENCY_TIMEOUT {
++            std::process::exit(1);
++        }
++        let _ = epoll.wait(&mut [EpollEvent::new(EpollFlags::EPOLLIN, 0)], 1_000u16);
+         if input_tb.dispatch().is_err() {
+             continue;
+         }
+@@ -1668,7 +1985,21 @@ fn emergency_mode(drm: &mut DrmBackend, uinput: &mut UInputHandle<File>) -> ! {
+ fn main() {
+     let mut drm = DrmBackend::open_card().unwrap();
+     let mut uinput = create_uinput();
+-    let _ = panic::catch_unwind(AssertUnwindSafe(|| real_main(&mut drm, &mut uinput)));
++    let res = panic::catch_unwind(AssertUnwindSafe(|| real_main(&mut drm, &mut uinput)));
++    // Suspend/resume re-creates the appletbdrm device, so our fd now points at a
++    // device that no longer exists (ENODEV). Emergency mode has nothing to draw on
++    // and would just hold a blank bar for EMERGENCY_TIMEOUT; exit right away and
++    // let systemd's Restart= reopen the new card.
++    if let Err(payload) = &res {
++        let msg = payload
++            .downcast_ref::<String>()
++            .map(String::as_str)
++            .or_else(|| payload.downcast_ref::<&str>().copied())
++            .unwrap_or("");
++        if msg.contains("os error 19") || drm.fb_info().is_err() {
++            std::process::exit(1);
++        }
++    }
+     emergency_mode(&mut drm, &mut uinput);
+ }
+ 
+@@ -1943,6 +2274,9 @@ fn real_main(drm: &mut DrmBackend, uinput: &mut UInputHandle<File>) {
+         .add(&frame_timer, EpollEvent::new(EpollFlags::EPOLLIN, 5))
+         .unwrap();
+     let mut frame_timer_armed = false;
++    // Self-diagnosis of a spinning loop: counts what woke the loop and what it
++    // did, and logs the tallies (only when the rate is abnormal) every 10 s.
++    let mut wake_stats = WakeStats::default();
+ 
+     let mut digitizer: Option<InputDevice> = None;
+     let mut touches = HashMap::new();
+@@ -1967,6 +2301,7 @@ fn real_main(drm: &mut DrmBackend, uinput: &mut UInputHandle<File>) {
+                 );
+                 let _ = USER_ICON_DIR.set(Some(dir.clone()));
+                 cfg_mgr.add_path(dir.join("config.toml"));
++                release_all(&mut touches, &mut layers, uinput);
+                 drop_privileges(&u.name, &groups);
+                 privileges_dropped = true;
+                 let (new_cfg, new_layers, new_widgets) = cfg_mgr.load_config();
+@@ -1981,7 +2316,10 @@ fn real_main(drm: &mut DrmBackend, uinput: &mut UInputHandle<File>) {
+                 widget_rt = WidgetRuntime::new(new_widgets, wake_write.clone());
+             }
+         }
+-        if let Some(new_widgets) = cfg_mgr.update_config(&mut cfg, &mut layers) {
++        let reloaded = cfg_mgr.update_config(&mut cfg, &mut layers, &mut |layers| {
++            release_all(&mut touches, layers, uinput)
++        });
++        if let Some(new_widgets) = reloaded {
+             media::set_lyric_offset(cfg.lyric_offset);
+             media::set_cover_blur(cfg.media_cover_blur);
+             media::set_art_cache(cfg.media_art_cache);
+@@ -2120,6 +2458,16 @@ fn real_main(drm: &mut DrmBackend, uinput: &mut UInputHandle<File>) {
+                     slider_animating = true;
+                 }
+                 for bi in collapse {
++                    // A group closes only once every member has idled.
++                    let busy = layer.group_of(bi).into_iter().any(|j| {
++                        fingered.contains(&(li, j))
++                            || layer.buttons[j].1.expand_state().is_some_and(|e| {
++                                e.expanded && e.last_interaction.elapsed() < SLIDER_COLLAPSE
++                            })
++                    });
++                    if busy {
++                        continue;
++                    }
+                     if layer.set_expanded(bi, false) && li == active_layer {
+                         needs_complete_redraw = true;
+                         slider_animating = true;
+@@ -2402,8 +2750,16 @@ fn real_main(drm: &mut DrmBackend, uinput: &mut UInputHandle<File>) {
+             }
+         }
+ 
++        // Wake just past the next clock boundary: each second when the layer
++        // shows seconds, else each minute. Without the per-second wake the
++        // clock only advanced on unrelated events and skipped seconds.
+         let now = Local::now();
+-        let ms_left = ((60 - now.second()) * 1000) as i32;
++        let sub_ms = (now.timestamp_subsec_millis() % 1000) as i32;
++        let ms_left = if layers[active_layer].faster_refresh {
++            1000 - sub_ms + 2
++        } else {
++            (60 - now.second() as i32) * 1000 - sub_ms + 2
++        };
+         let mut next_timeout_ms = min(ms_left, TIMEOUT_MS);
+ 
+         if cfg.enable_pixel_shift {
+@@ -2503,12 +2859,13 @@ fn real_main(drm: &mut DrmBackend, uinput: &mut UInputHandle<File>) {
+         // this is config-dependent (VisibleButtons / stretches) -- which is why
+         // some layouts froze and others did not. Sidestep it entirely: promote
+         // any widget change to a full-bar redraw so we never emit a toxic partial
+-        // clip. Full-bar draw is cheap (~4 ms with the SVG cache), and widget
+-        // ticks are seconds apart. (The 1 px keep-warm heartbeat never stalls in
+-        // the logs, so tiny clips are fine -- only widget-sized ones are toxic.)
+-        if !needs_complete_redraw && layers[active_layer].buttons.iter().any(|b| b.1.changed) {
+-            needs_complete_redraw = true;
+-        }
++        // clip. (The 1 px keep-warm heartbeat never stalls in the logs, so
++        // tiny clips are fine -- only widget-sized ones are toxic.) Only the
++        // FLUSH has to cover the bar: the changed buttons are still painted
++        // alone into the surface, which holds the rest of the bar intact. A
++        // full repaint on every slider-drag frame cost ~30% CPU at 50 fps.
++        let full_flush =
++            !needs_complete_redraw && layers[active_layer].buttons.iter().any(|b| b.1.changed);
+ 
+         // VRR-style pacing: render at most one frame per FRAME_PERIOD, on
+         // absolute deadlines -- next_frame advances by exactly one period per
+@@ -2586,6 +2943,11 @@ fn real_main(drm: &mut DrmBackend, uinput: &mut UInputHandle<File>) {
+                         true,
+                     )
+                 };
++                let clips = if full_flush && !clips.is_empty() {
++                    vec![ClipRect::new(0, 0, height, width)]
++                } else {
++                    clips
++                };
+                 let draw_done = Instant::now();
+                 // A changed button that is scrolled out of view produces no dirty
+                 // rects; flushing zero clips is EINVAL (this crashed the daemon),
+@@ -2627,6 +2989,7 @@ fn real_main(drm: &mut DrmBackend, uinput: &mut UInputHandle<File>) {
+                             out.copy_from_slice(&data);
+                         }
+                     }
++                    wake_stats.frames += 1;
+                     if let Err(err) = drm.dirty(&clips) {
+                         // A struggling appletbdrm surfaces its errors here;
+                         // panicking into emergency mode would only pile more
+@@ -2690,13 +3053,19 @@ fn real_main(drm: &mut DrmBackend, uinput: &mut UInputHandle<File>) {
+         // Arm the frame timer whenever another frame is coming: a deferred
+         // draw (still-marked changes), or an animation that keeps producing
+         // motion. The timerfd fires at the deadline with sub-ms precision.
+-        let frame_pending = scroll_animating
+-            || slider_animating
+-            || media_animating
+-            || needs_complete_redraw
+-            || backlight.soft_dim_animating()
+-            || backlight::dim_held()
+-            || layers[active_layer].buttons.iter().any(|b| b.1.changed);
++        let pending_why = [
++            scroll_animating,
++            slider_animating,
++            media_animating,
++            needs_complete_redraw,
++            backlight.soft_dim_animating(),
++            backlight::dim_held(),
++            layers[active_layer].has_visible_change(),
++        ];
++        for (n, why) in wake_stats.why.iter_mut().zip(pending_why) {
++            *n += why as u32;
++        }
++        let frame_pending = pending_why.iter().any(|&w| w);
+         if frame_pending {
+             let remaining = next_frame
+                 .saturating_duration_since(Instant::now())
+@@ -2724,6 +3093,7 @@ fn real_main(drm: &mut DrmBackend, uinput: &mut UInputHandle<File>) {
+         if backlight.current_bl() > 0 && !frame_pending && Instant::now() >= next_frame {
+             if last_flush.elapsed() >= HEARTBEAT_INTERVAL {
+                 let t0 = Instant::now();
++                wake_stats.heartbeats += 1;
+                 let _ = drm.dirty(&[ClipRect::new(0, 0, 1, 1)]);
+                 last_flush = Instant::now();
+                 if last_flush - t0 >= FLUSH_STALL_MIN {
+@@ -2745,13 +3115,20 @@ fn real_main(drm: &mut DrmBackend, uinput: &mut UInputHandle<File>) {
+             next_timeout_ms = min(next_timeout_ms, until.as_millis().max(1) as i32);
+         }
+ 
+-        match epoll.wait(
+-            &mut [EpollEvent::new(EpollFlags::EPOLLIN, 0)],
+-            next_timeout_ms as u16,
+-        ) {
+-            Err(Errno::EINTR) | Ok(_) => 0,
+-            e => e.unwrap(),
+-        };
++        let mut fired = [EpollEvent::new(EpollFlags::EPOLLIN, 0)];
++        match epoll.wait(&mut fired, next_timeout_ms as u16) {
++            Ok(0) => wake_stats.timeouts += 1,
++            Ok(_) => wake_stats.fd[(fired[0].data() as usize).min(5)] += 1,
++            Err(Errno::EINTR) => {}
++            e => {
++                e.unwrap();
++            }
++        }
++        wake_stats.loops += 1;
++        if frame_pending {
++            wake_stats.pending += 1;
++        }
++        wake_stats.report(next_timeout_ms);
+ 
+         _ = udev_monitor.iter().last();
+ 
+@@ -2772,10 +3149,18 @@ fn real_main(drm: &mut DrmBackend, uinput: &mut UInputHandle<File>) {
+             match event {
+                 Event::Device(DeviceEvent::Added(evt)) => {
+                     let dev = evt.device();
+-                    if dev.name().contains(" Touch Bar") || dev.name().contains("iBridge Touchpad") {
++                    if (dev.name().contains(" Touch Bar") || dev.name().contains("iBridge Touchpad"))
++                        && dev.has_capability(DeviceCapability::Touch)
++                    {
+                         digitizer = Some(dev);
+                     }
+                 }
++                Event::Device(DeviceEvent::Removed(evt)) => {
++                    release_all(&mut touches, &mut layers, uinput);
++                    if digitizer.as_ref() == Some(&evt.device()) {
++                        digitizer = None;
++                    }
++                }
+                 Event::Keyboard(KeyboardEvent::Key(key)) => {
+                     // Fn peeks at the next layer; with a single layer there is
+                     // nothing to peek at (or swap to).
+@@ -2801,7 +3186,13 @@ fn real_main(drm: &mut DrmBackend, uinput: &mut UInputHandle<File>) {
+                     }
+                 }
+                 Event::Touch(te) => {
+-                    if Some(te.device()) != digitizer || backlight.current_bl() == 0 {
++                    if matches!(te, TouchEvent::Cancel(_)) {
++                        release_all(&mut touches, &mut layers, uinput);
++                        continue;
++                    }
++                    if (Some(te.device()) != digitizer || backlight.current_bl() == 0)
++                        && matches!(te, TouchEvent::Down(_))
++                    {
+                         continue;
+                     }
+                     match te {
+@@ -3058,6 +3449,14 @@ fn real_main(drm: &mut DrmBackend, uinput: &mut UInputHandle<File>) {
+                             let Some(state) = touches.get_mut(&mtn.seat_slot()) else {
+                                 continue;
+                             };
++                            if state.target().is_some_and(|(l, b)| {
++                                layers
++                                    .get(l)
++                                    .is_none_or(|l| b.is_some_and(|b| b >= l.buttons.len()))
++                            }) {
++                                touches.remove(&mtn.seat_slot());
++                                continue;
++                            }
+                             if touch_log {
+                                 println!(
+                                     "touch: move slot={} x={x:.1} y={y:.1} state={}",
+@@ -3234,6 +3633,13 @@ fn real_main(drm: &mut DrmBackend, uinput: &mut UInputHandle<File>) {
+                             let Some(state) = touches.remove(&up.seat_slot()) else {
+                                 continue;
+                             };
++                            if state.target().is_some_and(|(l, b)| {
++                                layers
++                                    .get(l)
++                                    .is_none_or(|l| b.is_some_and(|b| b >= l.buttons.len()))
++                            }) {
++                                continue;
++                            }
+                             if touch_log {
+                                 println!(
+                                     "touch: up slot={} state={}",
+@@ -3470,7 +3876,7 @@ fn real_main(drm: &mut DrmBackend, uinput: &mut UInputHandle<File>) {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+-    use crate::style::Style;
++    use crate::style::{Color, Style};
+ 
+     const W: u16 = 2170;
+     const H: u16 = 60;
+@@ -3591,6 +3997,220 @@ mod tests {
+         assert_eq!(layer.buttons[2].0, 2);
+     }
+ 
++    #[test]
++    fn solo_slider_hides_neighbours_and_restores_them() {
++        let mut layer = slider_layer();
++        layer.buttons.push((3, Button::new_text("B".into(), vec![])));
++        layer.virtual_button_count = 4;
++        layer.base_stretches.push(1);
++        if let ButtonImage::Slider(s) = &mut layer.buttons[1].1.image {
++            s.solo = true;
++        }
++        if let Some(e) = layer.buttons[1].1.expand_state_mut() {
++            e.expanded_stretch = 2;
++        }
++        assert!(layer.set_expanded(1, true));
++        assert_eq!(layer.virtual_button_count, 4); // the bar keeps its slot count
++        assert_eq!(layer.buttons[1].0, 1); // no hidden button before it:
++        assert_eq!(layer.buttons[2].0, 3); // the leftover goes after it
++        assert_eq!(layer.buttons[3].0, 4);
++        assert_eq!(layer.button_at_slot(2), Some(1));
++        assert_eq!(layer.button_at_slot(3), None); // empty space beside it
++        assert!(layer.buttons[1].1.expand_state().unwrap().anim.is_none()); // no animation
++        assert!(layer.set_expanded(1, false));
++        assert_eq!(layer.virtual_button_count, 4);
++        assert_eq!(layer.buttons[2].0, 2);
++        assert_eq!(layer.buttons[3].0, 3);
++    }
++
++    #[test]
++    fn grouped_solo_sliders_open_together() {
++        let slider = |group: Option<&str>| ButtonConfig {
++            slider_get: Some("echo 50".into()),
++            slider_set: Some("true {}".into()),
++            slider_stretch: Some(3),
++            slider_solo: Some(true),
++            slider_group: group.map(Into::into),
++            ..Default::default()
++        };
++        let keys = vec![
++            ButtonConfig { text: Some("esc".into()), pinned: Some(true), ..Default::default() },
++            ButtonConfig { text: Some("A".into()), ..Default::default() },
++            slider(Some("light")),
++            slider(Some("light")),
++            slider(None),
++        ];
++        let mut layer = FunctionLayer::with_config(
++            keys, &mut Widgets::default(), &mut 0, 48, 0, true, true, true, true,
++        );
++        // Tapping the right one opens both; the ungrouped neighbour hides.
++        assert!(layer.set_expanded(3, true));
++        assert!(layer.buttons[2].1.expand_state().unwrap().expanded);
++        assert!(!layer.buttons[4].1.expand_state().unwrap().expanded);
++        assert!(layer.hidden_by_solo(1) && layer.hidden_by_solo(4));
++        assert!(!layer.hidden_by_solo(2) && !layer.hidden_by_solo(3));
++        assert_eq!(layer.virtual_button_count, 7); // esc + both expanded (3 + 3)
++        assert_eq!(layer.solo_label_slider(), Some(3)); // the tapped one
++        assert!(layer.set_expanded(2, false)); // closing one closes both
++        assert!(!layer.buttons[3].1.expand_state().unwrap().expanded);
++        assert!(!layer.hidden_by_solo(1));
++    }
++
++    #[test]
++    fn tucked_slider_mark_does_not_keep_frames_pending() {
++        // A tucked slider's poll marks it changed, but it is never painted;
++        // the mark must still clear, or the loop redraws at 60 fps forever.
++        let cfg = config::ConfigManager::new(vec![], 2008, 60).load_config().0;
++        let slider = |stretch: usize| ButtonConfig {
++            slider_get: Some("echo 50".into()),
++            slider_set: Some("true {}".into()),
++            stretch: Some(stretch),
++            slider_stretch: Some(3),
++            slider_solo: Some(true),
++            slider_group: Some("light".into()),
++            ..Default::default()
++        };
++        for scroll in [false, true] {
++            let keys = vec![
++                ButtonConfig { text: Some("A".into()), stretch: Some(8), ..Default::default() },
++                slider(0),
++                slider(1),
++            ];
++            let mut layer = FunctionLayer::with_config(
++                keys, &mut Widgets::default(), &mut 0, 48, if scroll { 4 } else { 0 },
++                true, true, true, true,
++            );
++            for b in layer.buttons.iter_mut() {
++                b.1.changed = true;
++            }
++            let surface = ImageSurface::create(Format::ARgb32, 60, 2008).unwrap();
++            layer.draw(&cfg, 2008, 60, &surface, (0.0, 0.0), false, 0.0, true, true);
++            assert!(layer.buttons.iter().all(|b| !b.1.changed), "scroll={scroll}");
++        }
++    }
++
++    #[test]
++    fn open_solo_slider_ignores_hidden_changes() {
++        let slider = ButtonConfig {
++            slider_get: Some("echo 50".into()),
++            slider_set: Some("true {}".into()),
++            stretch: Some(1),
++            slider_stretch: Some(3),
++            slider_solo: Some(true),
++            ..Default::default()
++        };
++        let keys = vec![
++            ButtonConfig { text: Some("clock".into()), stretch: Some(4), ..Default::default() },
++            slider,
++        ];
++        let mut layer = FunctionLayer::with_config(
++            keys, &mut Widgets::default(), &mut 0, 48, 0, true, true, true, true,
++        );
++        for b in layer.buttons.iter_mut() {
++            b.1.changed = false;
++        }
++        layer.buttons[0].1.changed = true; // the clock ticks
++        assert!(layer.has_visible_change());
++        assert!(layer.set_expanded(1, true));
++        layer.buttons[1].1.changed = false;
++        assert!(layer.hidden_by_solo(0));
++        assert!(!layer.has_visible_change()); // hidden behind the slider: no frame
++        assert!(layer.buttons[0].1.changed); // ...but still marked for the close
++    }
++
++    #[test]
++    fn partial_paint_matches_full_repaint() {
++        // The bar flushes whole, but only changed buttons are repainted into
++        // the surface: the result must be pixel-identical to a full repaint.
++        let cfg = config::ConfigManager::new(vec![], 2008, 60).load_config().0;
++        let make = || {
++            let keys = vec![
++                ButtonConfig { text: Some("esc".into()), pinned: Some(true), ..Default::default() },
++                ButtonConfig { text: Some("A".into()), stretch: Some(3), ..Default::default() },
++                ButtonConfig {
++                    slider_get: Some("echo 50".into()),
++                    slider_set: Some("true {}".into()),
++                    stretch: Some(1),
++                    slider_stretch: Some(4),
++                    slider_solo: Some(true),
++                    ..Default::default()
++                },
++                ButtonConfig { text: Some("B".into()), stretch: Some(2), ..Default::default() },
++            ];
++            let mut layer = FunctionLayer::with_config(
++                keys, &mut Widgets::default(), &mut 0, 48, 0, true, true, true, true,
++            );
++            layer.set_expanded(2, true);
++            layer
++        };
++        let pixels = |surface: &mut ImageSurface| surface.data().unwrap().to_vec();
++        let mut partial = make();
++        let mut s1 = ImageSurface::create(Format::ARgb32, 60, 2008).unwrap();
++        partial.draw(&cfg, 2008, 60, &s1, (0.0, 0.0), true, 0.0, true, true);
++        let before = pixels(&mut s1);
++        partial.apply_slider_value(2, 80);
++        assert!(partial.buttons[2].1.changed);
++        let clips = partial.draw(&cfg, 2008, 60, &s1, (0.0, 0.0), false, 0.0, true, true);
++        assert!(!clips.is_empty());
++        let mut full = make();
++        full.apply_slider_value(2, 80);
++        let mut s2 = ImageSurface::create(Format::ARgb32, 60, 2008).unwrap();
++        full.draw(&cfg, 2008, 60, &s2, (0.0, 0.0), true, 0.0, true, true);
++        let (a, b) = (pixels(&mut s1), pixels(&mut s2));
++        let diff = a.iter().zip(&b).filter(|(x, y)| x.abs_diff(**y) > 2).count();
++        assert!(diff < 40, "{diff} bytes differ");
++        let moved = before.iter().zip(&a).filter(|(x, y)| x.abs_diff(**y) > 2).count();
++        assert!(moved > 1000, "the value change must show ({moved} bytes)");
++    }
++
++    #[test]
++    fn tucked_group_slider_shows_only_when_open() {
++        let slider = |stretch: usize| ButtonConfig {
++            slider_get: Some("echo 50".into()),
++            slider_set: Some("true {}".into()),
++            stretch: Some(stretch),
++            slider_stretch: Some(3),
++            slider_solo: Some(true),
++            slider_group: Some("light".into()),
++            ..Default::default()
++        };
++        let keys = vec![
++            ButtonConfig { text: Some("esc".into()), pinned: Some(true), ..Default::default() },
++            ButtonConfig { text: Some("A".into()), stretch: Some(8), ..Default::default() },
++            slider(0),
++            slider(1),
++        ];
++        let mut layer = FunctionLayer::with_config(
++            keys, &mut Widgets::default(), &mut 0, 48, 0, true, true, true, true,
++        );
++        assert_eq!(layer.virtual_button_count, 10); // the tucked one takes no slot
++        assert_eq!(layer.button_at_slot(9), Some(3));
++        assert!(layer.set_expanded(3, true));
++        assert_eq!(layer.buttons[2].0, 4); // both open, filler before them
++        assert_eq!(layer.buttons[3].0, 7);
++        assert_eq!(layer.button_at_slot(4), Some(2));
++        assert_eq!(layer.button_at_slot(2), None); // the filler hits nothing
++        assert!(layer.set_expanded(3, false));
++        assert_eq!(layer.virtual_button_count, 10);
++        assert_eq!(layer.button_at_slot(9), Some(3));
++    }
++
++    #[test]
++    fn slider_level_color_interpolates_stops() {
++        let mut layer = slider_layer();
++        let ButtonImage::Slider(s) = &mut layer.buttons[1].1.image else {
++            panic!("not a slider");
++        };
++        assert!(s.level_color().is_none());
++        s.colors = vec![Color::rgb(0.0, 0.0, 1.0), Color::rgb(1.0, 0.0, 0.0)];
++        s.value = 0;
++        assert_eq!(s.level_color(), Some(Color::rgb(0.0, 0.0, 1.0)));
++        s.value = 50;
++        assert_eq!(s.level_color(), Some(Color::rgb(0.5, 0.0, 0.5)));
++        s.value = 100;
++        assert_eq!(s.level_color(), Some(Color::rgb(1.0, 0.0, 0.0)));
++    }
++
+     #[test]
+     fn slider_value_maps_track_position() {
+         let style = Style::default();
+diff --git a/src/media.rs b/src/media.rs
+index 6d6c1d7..64aa841 100644
+--- a/src/media.rs
++++ b/src/media.rs
+@@ -91,9 +91,13 @@ pub static MEDIA_STATE: Mutex<MediaInfo> = Mutex::new(MediaInfo {
+ });
+ 
+ /// Run a `playerctl` control verb (`play-pause`, `next`, `previous`) for the
+-/// active player, ignoring failure (there may be no player).
++/// active player, ignoring failure (there may be no player). Runs on its own
++/// thread so a slow `playerctl` can't stall the render loop.
+ pub fn control(verb: &str) {
+-    let _ = Command::new("playerctl").arg(verb).status();
++    let verb = verb.to_string();
++    thread::spawn(move || {
++        let _ = Command::new("playerctl").arg(verb).status();
++    });
+ }
+ 
+ /// Run the media widget's OnClick shell command, fire-and-forget. A thread
+diff --git a/src/widget.rs b/src/widget.rs
+index d9db2fc..43c7dc0 100644
+--- a/src/widget.rs
++++ b/src/widget.rs
+@@ -4,11 +4,14 @@ use serde::Deserialize;
+ use std::{
+     collections::HashMap,
+     io::Read,
+-    os::fd::{AsRawFd, OwnedFd, RawFd},
++    os::{
++        fd::{AsRawFd, OwnedFd, RawFd},
++        unix::process::CommandExt,
++    },
+     process::{Command, Stdio},
+     sync::{
+         atomic::{AtomicBool, Ordering},
+-        Arc, Mutex, MutexGuard,
++        mpsc, Arc, Mutex, MutexGuard,
+     },
+     thread,
+     time::{Duration, Instant},
+@@ -347,6 +350,7 @@ fn run_command(command: &str, stop: &AtomicBool) -> (WidgetOutput, bool) {
+     let child = Command::new("sh")
+         .arg("-c")
+         .arg(command)
++        .process_group(0)
+         .stdin(Stdio::null())
+         .stdout(Stdio::piped())
+         .stderr(Stdio::null())
+@@ -368,6 +372,27 @@ fn run_command(command: &str, stop: &AtomicBool) -> (WidgetOutput, bool) {
+             )
+         }
+     };
++    // Read on a thread: a command that backgrounds a child keeps the pipe
++    // open past `sh` exiting, which would block a plain read forever.
++    let buf = Arc::new(Mutex::new(Vec::new()));
++    let (done_tx, done_rx) = mpsc::channel();
++    if let Some(mut stdout) = child.stdout.take() {
++        let buf = buf.clone();
++        thread::spawn(move || {
++            let mut chunk = [0u8; 4096];
++            while let Ok(n) = stdout.read(&mut chunk) {
++                if n == 0 {
++                    break;
++                }
++                buf.lock().unwrap().extend_from_slice(&chunk[..n]);
++            }
++            let _ = done_tx.send(());
++        });
++    }
++    let kill_group = |child: &mut std::process::Child| {
++        unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
++        let _ = child.kill();
++    };
+     let start = Instant::now();
+     let mut ok = false;
+     loop {
+@@ -385,7 +410,7 @@ fn run_command(command: &str, stop: &AtomicBool) -> (WidgetOutput, bool) {
+                             COMMAND_TIMEOUT.as_secs()
+                         );
+                     }
+-                    let _ = child.kill();
++                    kill_group(&mut child);
+                     let _ = child.wait();
+                     return if timed_out {
+                         (
+@@ -405,10 +430,13 @@ fn run_command(command: &str, stop: &AtomicBool) -> (WidgetOutput, bool) {
+             Err(_) => break,
+         }
+     }
+-    let mut out = String::new();
+-    if let Some(mut stdout) = child.stdout.take() {
+-        let _ = stdout.read_to_string(&mut out);
++    // `sh` is gone; give the reader a moment, then kill any leftover group
++    // still holding the pipe.
++    if done_rx.recv_timeout(Duration::from_millis(500)).is_err() {
++        kill_group(&mut child);
++        let _ = done_rx.recv_timeout(Duration::from_millis(500));
+     }
++    let out = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
+     (parse_output(&out), ok)
+ }
+ 
